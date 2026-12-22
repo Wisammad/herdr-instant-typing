@@ -1,0 +1,2211 @@
+diff --git a/src/client/mod.rs b/src/client/mod.rs
+index f55db19..fa5cd98 100644
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -200,6 +200,7 @@ fn run_client_with_mode(
+             .with_startup_onboarding(loaded_config.config.should_show_onboarding())
+             .with_keybinding_source(keybinding_source)
+             .with_process_endpoint_preferences(&socket_path)
++            .with_remote_session(is_remote_client_process())
+     });
+     let mouse_capture = loaded_config.config.ui.mouse_capture;
+     let mouse_scroll_lines = loaded_config.config.ui.mouse_scroll_lines();
+@@ -2325,7 +2326,8 @@ async fn run_client_loop(
+                         outcome.repaint |= notification_repaint
+                             | shell.tick_copy_feedback(now)
+                             | shell.tick_workspace_highlight(now)
+-                            | shell.tick_endpoint_error(now);
++                            | shell.tick_endpoint_error(now)
++                            | shell.tick_predictions(now);
+                         let frame = outcome
+                             .repaint
+                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
+diff --git a/src/client/shell.rs b/src/client/shell.rs
+index 2d18044..6ac90c3 100644
+--- a/src/client/shell.rs
++++ b/src/client/shell.rs
+@@ -27,6 +27,8 @@ mod mouse;
+ mod notification_policy;
+ mod notifications;
+ mod overlay_input;
++mod prediction;
++mod predictive_echo;
+ mod preferences;
+ mod render;
+ mod scroll;
+diff --git a/src/client/shell/composition.rs b/src/client/shell/composition.rs
+index b7ab4a9..a46ebe8 100644
+--- a/src/client/shell/composition.rs
++++ b/src/client/shell/composition.rs
+@@ -344,6 +344,8 @@ impl ClientShellState {
+             frame.cells[start..start + usize::from(bar.width)].to_vec()
+         });
+         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
++        let prediction_draw = self.draw_predictions(&mut frame, layout.pane_surface);
++        self.prediction.commit_draw(prediction_draw);
+         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
+         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
+         let has_selection = self
+diff --git a/src/client/shell/config.rs b/src/client/shell/config.rs
+index 04a3ddb..e7bd568 100644
+--- a/src/client/shell/config.rs
++++ b/src/client/shell/config.rs
+@@ -90,6 +90,7 @@ impl ClientShellState {
+                     self.config.agent_panel_sort = agent_panel_sort;
+                 }
+                 self.set_local_config_diagnostic(self.config.local_config_diagnostic(&diagnostics));
++                self.prediction.set_mode(self.config.predictive_echo);
+                 if let Some(snapshot) = self.snapshot.as_deref() {
+                     let profile = snapshot.server_keybindings_toml.clone();
+                     let commands = snapshot.commands.clone();
+@@ -159,9 +160,17 @@ impl ClientShellConfig {
+             preferences: preferences::ClientChromePreferences::default(),
+             startup_config_diagnostic: None,
+             startup_onboarding: false,
++            predictive_echo: config.remote.predictive_echo,
++            prediction_excluded_key: config.remote_image_paste_key().ok().flatten(),
++            remote_session: false,
+         }
+     }
+ 
++    pub(crate) fn with_remote_session(mut self, remote_session: bool) -> Self {
++        self.remote_session = remote_session;
++        self
++    }
++
+     pub(crate) fn with_startup_config_diagnostic(mut self, diagnostic: Option<String>) -> Self {
+         self.startup_config_diagnostic = diagnostic;
+         self
+@@ -321,6 +330,7 @@ impl ClientShellConfig {
+             match config.live_keybinds_with_diagnostics() {
+                 Ok((mut keybinds, keybind_diagnostics)) => {
+                     self.local_keys = config.keys.clone();
++                    self.prediction_excluded_key = config.remote_image_paste_key().ok().flatten();
+                     if self.keybinding_source == ClientShellKeybindingSource::RemoteLocal {
+                         keybinds.keybinds.custom_commands.clear();
+                     }
+@@ -374,6 +384,9 @@ impl ClientShellConfig {
+             self.theme_name = self.theme_runtime.manual_name.clone();
+             self.palette = crate::app::client_palette_from_config(config);
+         }
++        if !invalid_section("remote") {
++            self.predictive_echo = config.remote.predictive_echo;
++        }
+         if !invalid_section("experimental") {
+             self.switch_ascii_input_source_in_prefix =
+                 config.experimental.switch_ascii_input_source_in_prefix;
+diff --git a/src/client/shell/prediction.rs b/src/client/shell/prediction.rs
+new file mode 100644
+index 0000000..e874d94
+--- /dev/null
++++ b/src/client/shell/prediction.rs
+@@ -0,0 +1,859 @@
++//! Mosh-style predictive local echo for one remote pane.
++//!
++//! The engine is pure client presentation state: it never touches the authoritative pane
++//! surface. It remembers which printable characters were sent to the focused pane, checks each
++//! authoritative surface against them, and draws the still-unechoed ones, and the blanks Backspace leaves, over the composed
++//! frame. In `adaptive` mode, predictions start in a tentative epoch and stay hidden until the
++//! pane echoes one of them, so prompts that do not echo (passwords) never show predicted text.
++//! `always` draws at once when the cursor is settled, so there they show for a moment.
++
++use std::collections::VecDeque;
++use std::time::{Duration, Instant};
++
++use crate::config::PredictiveEchoConfig;
++use crate::protocol::{CellData, CursorState, FrameData, SurfaceRect};
++
++/// `adaptive` draws predictions only when the measured echo round trip is slower than this.
++const ADAPTIVE_DISPLAY_SRTT: Duration = Duration::from_millis(30);
++/// Predictions are underlined from the start on links slower than this.
++const UNDERLINE_SRTT: Duration = Duration::from_millis(80);
++const MIN_TIMEOUT: Duration = Duration::from_millis(250);
++const MAX_TIMEOUT: Duration = Duration::from_millis(1500);
++/// How long text stays on screen while the pane sends nothing at all.
++const SILENT_TIMEOUT: Duration = Duration::from_secs(5);
++/// The most waiting time one surface update accounts for: a longer gap is a stalled connection.
++const MAX_UPDATE_GAP: Duration = Duration::from_millis(250);
++const TIMEOUT_SLACK: Duration = Duration::from_millis(50);
++
++/// Modifier bits that make a space visible, so a cell carrying them is not blank.
++const VISIBLE_BLANK_MODIFIERS: u16 = ratatui::style::Modifier::UNDERLINED.bits()
++    | ratatui::style::Modifier::REVERSED.bits()
++    | ratatui::style::Modifier::CROSSED_OUT.bits()
++    | ratatui::style::Modifier::SLOW_BLINK.bits()
++    | ratatui::style::Modifier::RAPID_BLINK.bits();
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Epoch {
++    /// Predictions are tracked but not drawn until the pane echoes one of them.
++    Tentative,
++    /// The pane has echoed a prediction since the last unpredictable input.
++    Confirmed,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct PendingGlyph {
++    col: u16,
++    /// The typed character, or the blank a Backspace leaves behind.
++    ch: char,
++    erase: bool,
++    sent_at: Instant,
++}
++
++impl PendingGlyph {
++    fn cursor_after(&self) -> u16 {
++        if self.erase {
++            self.col
++        } else {
++            self.col.saturating_add(1)
++        }
++    }
++}
++
++/// Authoritative state of the pane predictions apply to, in pane-surface coordinates.
++pub(crate) struct PredictionView<'a> {
++    /// Identity of the pane, endpoint, connection generation and geometry. Any change
++    /// invalidates every outstanding prediction.
++    pub(crate) context: u64,
++    pub(crate) frame: &'a FrameData,
++    pub(crate) inner: SurfaceRect,
++}
++
++impl PredictionView<'_> {
++    fn cell(&self, col: u16, row: u16) -> Option<&CellData> {
++        if col >= self.frame.width || row >= self.frame.height {
++            return None;
++        }
++        self.frame
++            .cells
++            .get(usize::from(row) * usize::from(self.frame.width) + usize::from(col))
++    }
++
++    fn cursor(&self) -> Option<&CursorState> {
++        self.frame.cursor.as_ref()
++    }
++
++    fn contains(&self, col: u16, row: u16) -> bool {
++        col >= self.inner.x
++            && row >= self.inner.y
++            && col < self.inner.x.saturating_add(self.inner.width)
++            && row < self.inner.y.saturating_add(self.inner.height)
++    }
++}
++
++pub(crate) struct PredictionEngine {
++    mode: PredictiveEchoConfig,
++    context: u64,
++    row: u16,
++    inner_x: u16,
++    /// Symbol hashes of the predicted row across the pane's inner width, captured with the
++    /// first pending prediction. Columns outside the predicted run must keep these symbols.
++    baseline: Vec<u64>,
++    /// The authoritative cursor column before the first pending prediction.
++    start_x: u16,
++    /// How many pending predictions the last surface may already include, because an insertion
++    /// and its erasure cancel out and the pane sends nothing for them.
++    maybe_applied: usize,
++    /// Unpredictable input followed the pending predictions: they stay on screen until the pane
++    /// echoes them, and nothing is added behind them.
++    sealed: bool,
++    /// The last surface update or progress, and how long the pane has kept sending updates that
++    /// do not include the first pending prediction.
++    heard_at: Option<Instant>,
++    ignored_for: Duration,
++    pending: VecDeque<PendingGlyph>,
++    epoch: Epoch,
++    srtt: Option<Duration>,
++    /// When the pane last got input or output that may still move its cursor.
++    unsettled_at: Option<Instant>,
++    /// Whether the last composed frame carried predicted glyphs, and when it was drawn.
++    drawn_at: Option<Instant>,
++    repaint: bool,
++}
++
++impl Default for PredictionEngine {
++    fn default() -> Self {
++        Self::new(PredictiveEchoConfig::Off)
++    }
++}
++
++impl PredictionEngine {
++    pub(crate) fn new(mode: PredictiveEchoConfig) -> Self {
++        Self {
++            mode,
++            context: 0,
++            row: 0,
++            inner_x: 0,
++            baseline: Vec::new(),
++            start_x: 0,
++            maybe_applied: 0,
++            sealed: false,
++            heard_at: None,
++            ignored_for: Duration::ZERO,
++            pending: VecDeque::new(),
++            epoch: Epoch::Tentative,
++            srtt: None,
++            unsettled_at: None,
++            drawn_at: None,
++            repaint: false,
++        }
++    }
++
++    pub(crate) fn set_mode(&mut self, mode: PredictiveEchoConfig) {
++        if self.mode != mode {
++            self.mode = mode;
++            self.reset();
++        }
++    }
++
++    pub(crate) fn enabled(&self) -> bool {
++        self.mode != PredictiveEchoConfig::Off
++    }
++
++    /// Nothing is pending and nothing predicted is on screen.
++    pub(crate) fn is_idle(&self) -> bool {
++        self.pending.is_empty() && self.drawn_at.is_none()
++    }
++
++    /// The last composed frame carried predicted glyphs, so a retained patch cannot be
++    /// blitted over it without a full compose erasing them.
++    pub(crate) fn drawn(&self) -> bool {
++        self.drawn_at.is_some()
++    }
++
++    /// Predictions would be drawn by the next compose.
++    pub(crate) fn visible(&self) -> bool {
++        self.epoch == Epoch::Confirmed
++            && !self.pending.is_empty()
++            && match self.mode {
++                PredictiveEchoConfig::Off => false,
++                PredictiveEchoConfig::Always => true,
++                PredictiveEchoConfig::Adaptive => {
++                    self.srtt.is_some_and(|srtt| srtt > ADAPTIVE_DISPLAY_SRTT)
++                }
++            }
++    }
++
++    pub(crate) fn repaint_pending(&self) -> bool {
++        self.repaint
++    }
++
++    pub(crate) fn take_repaint(&mut self) -> bool {
++        std::mem::take(&mut self.repaint)
++    }
++
++    /// Input the pane receives but that cannot be predicted: drop every prediction and hide
++    /// the next ones until the pane echoes again.
++    pub(crate) fn reset(&mut self) {
++        self.pending.clear();
++        self.maybe_applied = 0;
++        self.sealed = false;
++        self.epoch = Epoch::Tentative;
++        if self.drawn_at.is_some() {
++            self.repaint = true;
++        }
++    }
++
++    /// Like [`Self::reset`], for input or a mismatch that may move the cursor one round trip later.
++    pub(crate) fn unsettle(&mut self, now: Instant) {
++        self.reset();
++        self.unsettled_at = Some(now);
++    }
++
++    /// Input whose effect is unknown: what was typed before it still arrives.
++    pub(crate) fn seal(&mut self, now: Instant) {
++        if self.pending.is_empty() {
++            self.reset();
++        }
++        self.sealed = !self.pending.is_empty();
++        self.unsettled_at = Some(now);
++    }
++
++    /// Records a printable character sent to the pane. Anything that cannot be predicted
++    /// seals the run instead, because the pane still receives it.
++    pub(crate) fn predict(&mut self, view: &PredictionView<'_>, ch: char, now: Instant) {
++        if !self.start_prediction(view, now) {
++            return;
++        }
++        match self.next_target(view, ch) {
++            Some(col) => self.push(view, col, ch, false, now),
++            None => self.seal(now),
++        }
++    }
++
++    /// Records a Backspace sent to the pane.
++    pub(crate) fn predict_erase(&mut self, view: &PredictionView<'_>, now: Instant) {
++        if !self.start_prediction(view, now) {
++            return;
++        }
++        match self.erase_target(view) {
++            EraseTarget::Col(col) => self.push(view, col, ' ', true, now),
++            // The pane most likely ignores it: dropping the pending erasures would flash their
++            // text back for a round trip.
++            EraseTarget::InputStart => self.unsettled_at = Some(now),
++            EraseTarget::Unknown => self.seal(now),
++        }
++    }
++
++    /// Records a key that erases the word before the cursor.
++    pub(crate) fn predict_erase_word(&mut self, view: &PredictionView<'_>, now: Instant) {
++        if !self.start_prediction(view, now) {
++            return;
++        }
++        match self.word_before_cursor(view) {
++            Some(count) => (0..count).for_each(|_| self.predict_erase(view, now)),
++            None => self.seal(now),
++        }
++    }
++
++    /// The length of a plain word and the blanks after it. Programs disagree on where a word with
++    /// punctuation starts, so those are not predicted.
++    fn word_before_cursor(&self, view: &PredictionView<'_>) -> Option<usize> {
++        let (cursor, row) = self.predicted_cursor(view)?;
++        let before: Vec<char> = (view.inner.x..cursor)
++            .rev()
++            .map(|col| match self.pending_at(col) {
++                Some(glyph) => glyph.ch,
++                None => view
++                    .cell(col, row)
++                    .and_then(|cell| cell.symbol.chars().next())
++                    .unwrap_or('\0'),
++            })
++            .collect();
++        let blanks = before.iter().take_while(|ch| **ch == ' ').count();
++        let word = before[blanks..]
++            .iter()
++            .take_while(|ch| ch.is_alphanumeric())
++            .count();
++        let edge = before.get(blanks + word).copied().unwrap_or(' ');
++        (word > 0 && matches!(edge, ' ' | '\u{a0}')).then_some(blanks + word)
++    }
++
++    fn start_prediction(&mut self, view: &PredictionView<'_>, now: Instant) -> bool {
++        if self.enabled() && !self.pending.is_empty() && view.context != self.context {
++            self.reset();
++        }
++        if self.sealed {
++            self.unsettled_at = Some(now);
++        }
++        self.enabled() && !self.sealed
++    }
++
++    fn push(&mut self, view: &PredictionView<'_>, col: u16, ch: char, erase: bool, now: Instant) {
++        if self.pending.is_empty() {
++            // `always` trusts a settled cursor, so the first burst is drawn without a round trip.
++            if self.mode == PredictiveEchoConfig::Always
++                && self
++                    .unsettled_at
++                    .is_none_or(|at| now >= at + self.settle_time())
++            {
++                self.epoch = Epoch::Confirmed;
++            }
++            self.capture_baseline(view);
++            self.heard_at = Some(now);
++            self.ignored_for = Duration::ZERO;
++        }
++        self.pending.push_back(PendingGlyph {
++            col,
++            ch,
++            erase,
++            sent_at: now,
++        });
++        self.maybe_applied = self.last_match(view);
++        if self.visible() {
++            self.repaint = true;
++        }
++    }
++
++    /// The cursor as every pending prediction leaves it.
++    fn predicted_cursor(&self, view: &PredictionView<'_>) -> Option<(u16, u16)> {
++        let cursor = view.cursor().filter(|cursor| cursor.visible)?;
++        if !view.contains(cursor.x, cursor.y) {
++            return None;
++        }
++        match self.pending.back() {
++            Some(last) => (cursor.y == self.row).then_some((last.cursor_after(), self.row)),
++            None => Some((cursor.x, cursor.y)),
++        }
++    }
++
++    fn pending_at(&self, col: u16) -> Option<&PendingGlyph> {
++        self.pending.iter().rev().find(|glyph| glyph.col == col)
++    }
++
++    fn next_target(&self, view: &PredictionView<'_>, ch: char) -> Option<u16> {
++        if !(' '..='~').contains(&ch)
++            && !(ch.is_alphanumeric() && unicode_width::UnicodeWidthChar::width(ch) == Some(1))
++        {
++            return None;
++        }
++        let (col, row) = self.predicted_cursor(view)?;
++        let last_col = view
++            .inner
++            .x
++            .saturating_add(view.inner.width)
++            .checked_sub(1)?;
++        if col >= last_col {
++            return None;
++        }
++        if let Some(glyph) = self.pending_at(col) {
++            return glyph.erase.then_some(col);
++        }
++        let run_bg = view.cell(view.cursor()?.x, row)?.bg;
++        blank_cell(view.cell(col, row)?, run_bg).then_some(col)
++    }
++
++    fn erase_target(&self, view: &PredictionView<'_>) -> EraseTarget {
++        let Some((cursor, row)) = self.predicted_cursor(view) else {
++            return EraseTarget::Unknown;
++        };
++        let blank = |col| match self.pending_at(col) {
++            Some(glyph) => glyph.ch == ' ',
++            None => view
++                .cell(col, row)
++                .is_some_and(|cell| settled_symbol(cell) == " "),
++        };
++        // Erasing in the middle of a line shifts the text after it.
++        if !(cursor..view.inner.x.saturating_add(view.inner.width)).all(blank) {
++            return EraseTarget::Unknown;
++        }
++        if cursor <= view.inner.x {
++            return EraseTarget::InputStart;
++        }
++        let col = cursor - 1;
++        if self.pending_at(col).is_some_and(|glyph| !glyph.erase) {
++            return EraseTarget::Col(col);
++        }
++        let symbol = |col| view.cell(col, row).map_or("", |cell| cell.symbol.as_str());
++        if is_text(symbol(col)) {
++            return EraseTarget::Col(col);
++        }
++        match symbol(col) {
++            // A blank after text was typed; one after a prompt belongs to the prompt.
++            " " => (view.inner.x..col)
++                .rev()
++                .map(symbol)
++                .find(|symbol| *symbol != " ")
++                .filter(|symbol| is_text(symbol) && !matches!(*symbol, "$" | "%" | "#" | ">" | ":"))
++                .map_or(EraseTarget::InputStart, |_| EraseTarget::Col(col)),
++            "\u{a0}" => EraseTarget::InputStart,
++            _ => EraseTarget::Unknown,
++        }
++    }
++
++    fn capture_baseline(&mut self, view: &PredictionView<'_>) {
++        self.context = view.context;
++        let (x, row) = view.cursor().map_or((0, 0), |cursor| (cursor.x, cursor.y));
++        self.start_x = x;
++        self.row = row;
++        self.inner_x = view.inner.x;
++        self.baseline.clear();
++        self.baseline.extend((0..view.inner.width).map(|offset| {
++            view.cell(view.inner.x.saturating_add(offset), row)
++                .map_or(0, |cell| symbol_hash(settled_symbol(cell)))
++        }));
++    }
++
++    /// Checks a new authoritative surface against the pending predictions. `view` is None when
++    /// the pane is no longer eligible (focus, mode, overlay, scroll, connection...).
++    pub(crate) fn reconcile(&mut self, view: Option<&PredictionView<'_>>, now: Instant) {
++        if self.pending.is_empty() {
++            return;
++        }
++        let waiting = self.pending.len();
++        let gap = self
++            .heard_at
++            .replace(now)
++            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
++        if !self.confirm_and_check(view, now) {
++            self.unsettle(now);
++        } else if self.pending.len() < waiting {
++            self.ignored_for = Duration::ZERO;
++        } else {
++            self.ignored_for += gap.min(MAX_UPDATE_GAP);
++            if self.ignored_for >= self.timeout() {
++                self.give_up(now);
++            }
++        }
++        // Every surface update that reaches here is presented through a full compose while
++        // predictions are drawn, so it needs no separate repaint.
++        self.repaint = false;
++    }
++
++    fn confirm_and_check(&mut self, view: Option<&PredictionView<'_>>, now: Instant) -> bool {
++        let Some(view) = view.filter(|view| view.context == self.context) else {
++            return false;
++        };
++        let Some(cursor) = view.cursor() else {
++            return false;
++        };
++        let moved = cursor.y != self.row;
++        if moved || !self.rest_unchanged(view) {
++            return self.follow_cursor(view, now);
++        }
++        if let Some(applied) = (0..=self.pending.len()).find(|count| self.reached(view, *count)) {
++            self.confirm(applied, now);
++            self.maybe_applied = self.last_match(view);
++            return true;
++        }
++        // The surface may be between two steps; anything else means the pane did not do what was
++        // predicted.
++        self.maybe_applied = 0;
++        let cursors = || {
++            std::iter::once(self.start_x).chain(self.pending.iter().map(PendingGlyph::cursor_after))
++        };
++        let plausible = cursors().min().is_some_and(|min| cursor.x >= min)
++            && cursors().max().is_some_and(|max| cursor.x <= max)
++            && self.pending.iter().all(|glyph| {
++                shows(view, glyph.col, self.row, self.baseline_at(glyph.col))
++                    || self.shows_step_after(view, glyph.col, 0)
++            });
++        plausible || self.follow_cursor(view, now)
++    }
++
++    /// Editing the end of a line never changes the rest of the row. A redraw, an insertion that
++    /// shifted text right of the cursor, or a scroll does.
++    fn rest_unchanged(&self, view: &PredictionView<'_>) -> bool {
++        self.baseline.iter().enumerate().all(|(offset, hash)| {
++            let col = self.inner_x.saturating_add(offset as u16);
++            self.pending_at(col).is_some() || shows(view, col, self.row, *hash)
++        })
++    }
++
++    fn confirm(&mut self, applied: usize, now: Instant) {
++        if applied > 0 {
++            self.epoch = Epoch::Confirmed;
++        }
++        for _ in 0..applied {
++            if let Some(sent_at) = self.apply_first() {
++                self.sample_rtt(now.saturating_duration_since(sent_at));
++            }
++        }
++        if self.pending.is_empty() && self.sealed {
++            self.reset();
++        }
++    }
++
++    /// The line wrapped or the pane scrolled: finds the word being typed where the cursor is now
++    /// and continues the predictions that are still on their way from there.
++    fn follow_cursor(&mut self, view: &PredictionView<'_>, now: Instant) -> bool {
++        let Some((x, row)) = view
++            .cursor()
++            .map(|cursor| (cursor.x, cursor.y))
++            .filter(|(x, row)| view.contains(*x, *row))
++        else {
++            return false;
++        };
++        let blank = char_hash(' ');
++        let word: Vec<u64> = (view.inner.x..x)
++            .rev()
++            .map_while(|col| view.cell(col, row))
++            .take_while(|cell| !matches!(cell.symbol.as_str(), " " | "\u{a0}"))
++            .map(|cell| symbol_hash(&cell.symbol))
++            .collect();
++        let continues = |count: usize| {
++            let end = self.cursor_at(count);
++            if word.is_empty() {
++                // Between words only an unwrapped line can be recognised.
++                return end == x
++                    && (self.inner_x..x)
++                        .all(|col| shows(view, col, row, self.value_at(col, count)));
++            }
++            word.iter()
++                .chain(std::iter::once(&blank))
++                .enumerate()
++                .all(|(back, hash)| {
++                    let col = end
++                        .checked_sub(1 + back as u16)
++                        .filter(|col| *col >= self.inner_x);
++                    col.map_or(*hash == blank, |col| {
++                        let value = self.value_at(col, count);
++                        value == *hash || (*hash == blank && value == char_hash('\u{a0}'))
++                    })
++                })
++        };
++        let Some(applied) = (0..=self.pending.len()).find(|count| continues(*count)) else {
++            return false;
++        };
++        let right_is_blank = (x..view.inner.x.saturating_add(view.inner.width)).all(|col| {
++            view.cell(col, row)
++                .is_some_and(|cell| settled_symbol(cell) == " ")
++        });
++        if !right_is_blank {
++            return false;
++        }
++        self.confirm(applied, now);
++        self.capture_baseline(view);
++        let mut cursor = x;
++        for glyph in &mut self.pending {
++            if glyph.erase {
++                cursor = cursor.saturating_sub(1);
++            }
++            glyph.col = cursor;
++            cursor = glyph.cursor_after();
++        }
++        self.maybe_applied = 0;
++        self.pending
++            .iter()
++            .all(|glyph| view.contains(glyph.col, row) && view.contains(glyph.cursor_after(), row))
++    }
++
++    fn cursor_at(&self, count: usize) -> u16 {
++        count
++            .checked_sub(1)
++            .and_then(|last| self.pending.get(last))
++            .map_or(self.start_x, PendingGlyph::cursor_after)
++    }
++
++    /// What `col` holds after the first `count` predictions.
++    fn value_at(&self, col: u16, count: usize) -> u64 {
++        self.pending
++            .iter()
++            .take(count)
++            .rev()
++            .find(|glyph| glyph.col == col)
++            .map_or_else(|| self.baseline_at(col), |glyph| char_hash(glyph.ch))
++    }
++
++    fn shows_step_after(&self, view: &PredictionView<'_>, col: u16, count: usize) -> bool {
++        self.pending
++            .iter()
++            .skip(count)
++            .filter(|glyph| glyph.col == col)
++            .any(|glyph| shows(view, col, self.row, char_hash(glyph.ch)))
++    }
++
++    /// Whether the cursor is where the first `count` predictions leave it. Under fast typing the
++    /// cells are often one step ahead of it.
++    fn reached(&self, view: &PredictionView<'_>, count: usize) -> bool {
++        view.cursor()
++            .is_some_and(|cursor| cursor.x == self.cursor_at(count))
++            && self.pending.iter().all(|glyph| {
++                shows(view, glyph.col, self.row, self.value_at(glyph.col, count))
++                    || self.shows_step_after(view, glyph.col, count)
++            })
++    }
++
++    fn baseline_at(&self, col: u16) -> u64 {
++        self.baseline
++            .get(usize::from(col.saturating_sub(self.inner_x)))
++            .copied()
++            .unwrap_or(0)
++    }
++
++    /// Whether the surface shows exactly what the first `count` predictions produce.
++    fn matches(&self, view: &PredictionView<'_>, count: usize) -> bool {
++        view.cursor()
++            .is_some_and(|cursor| cursor.x == self.cursor_at(count))
++            && self
++                .pending
++                .iter()
++                .all(|glyph| shows(view, glyph.col, self.row, self.value_at(glyph.col, count)))
++    }
++
++    fn last_match(&self, view: &PredictionView<'_>) -> usize {
++        (0..=self.pending.len())
++            .rev()
++            .find(|count| self.matches(view, *count))
++            .unwrap_or(0)
++    }
++
++    /// Folds the first prediction into the authoritative baseline.
++    fn apply_first(&mut self) -> Option<Instant> {
++        let glyph = self.pending.pop_front()?;
++        self.start_x = glyph.cursor_after();
++        if let Some(slot) = self
++            .baseline
++            .get_mut(usize::from(glyph.col.saturating_sub(self.inner_x)))
++        {
++            *slot = char_hash(glyph.ch);
++        }
++        Some(glyph.sent_at)
++    }
++
++    fn sample_rtt(&mut self, sample: Duration) {
++        self.srtt = Some(match self.srtt {
++            None => sample,
++            Some(srtt) => (srtt * 7 + sample) / 8,
++        });
++    }
++
++    /// How long an echo may take. A busy pane answers late, and dropping text that is still on
++    /// its way makes it flicker.
++    fn timeout(&self) -> Duration {
++        self.settle_time()
++            .saturating_mul(2)
++            .clamp(MIN_TIMEOUT, MAX_TIMEOUT)
++    }
++
++    /// How long input with an unknown effect keeps the cursor untrusted.
++    fn settle_time(&self) -> Duration {
++        match self.srtt {
++            None => MAX_TIMEOUT,
++            Some(srtt) => (srtt * 2 + TIMEOUT_SLACK).clamp(MIN_TIMEOUT, MAX_TIMEOUT),
++        }
++    }
++
++    fn underline_at(&self, glyph: &PendingGlyph) -> Option<Instant> {
++        self.srtt.map(|srtt| glyph.sent_at + srtt)
++    }
++
++    /// Expires predictions the pane never echoed and returns whether the screen must be
++    /// recomposed, even if the endpoint stays silent.
++    pub(crate) fn tick(&mut self, now: Instant) -> bool {
++        if let Some(oldest) = self.pending.front() {
++            if now >= self.expiry(oldest) {
++                self.give_up(now);
++            } else if let Some(drawn_at) = self.drawn_at.filter(|_| self.visible()) {
++                // A drawn glyph that has outlived one round trip is redrawn underlined.
++                self.repaint |= self.pending.iter().any(|glyph| {
++                    self.underline_at(glyph)
++                        .is_some_and(|at| at > drawn_at && at <= now)
++                });
++            }
++        }
++        self.take_repaint()
++    }
++
++    fn expiry(&self, oldest: &PendingGlyph) -> Instant {
++        self.heard_at.unwrap_or(oldest.sent_at).max(oldest.sent_at) + SILENT_TIMEOUT
++    }
++
++    /// The pane had its time to answer: what it already shows is settled, the rest is dropped.
++    fn give_up(&mut self, now: Instant) {
++        if self.maybe_applied == 0 {
++            self.unsettle(now);
++            return;
++        }
++        for _ in 0..std::mem::take(&mut self.maybe_applied) {
++            self.apply_first();
++        }
++        self.ignored_for = Duration::ZERO;
++        self.sealed &= !self.pending.is_empty();
++        self.repaint |= self.pending.is_empty() && self.drawn_at.is_some();
++    }
++
++    pub(crate) fn deadline(&self) -> Option<Instant> {
++        let oldest = self.pending.front()?;
++        let expiry = self.expiry(oldest);
++        let underline = self
++            .drawn_at
++            .filter(|_| self.visible())
++            .and_then(|drawn_at| {
++                self.pending
++                    .iter()
++                    .filter_map(|glyph| self.underline_at(glyph))
++                    .filter(|at| *at > drawn_at)
++                    .min()
++            });
++        Some(underline.map_or(expiry, |underline| underline.min(expiry)))
++    }
++
++    /// Draws visible predictions over a composed frame whose pane surface starts at `origin`.
++    /// The caller passes the result to [`Self::commit_draw`] once composition owns the frame.
++    pub(crate) fn draw(
++        &self,
++        view: Option<&PredictionView<'_>>,
++        frame: &mut FrameData,
++        origin: (u16, u16),
++        now: Instant,
++    ) -> PredictionDraw {
++        let Some(first) = self.pending.front() else {
++            return PredictionDraw::Nothing;
++        };
++        let Some(view) = view.filter(|view| view.context == self.context) else {
++            return PredictionDraw::Invalid;
++        };
++        if !self.visible() {
++            return PredictionDraw::Nothing;
++        }
++        // Typed text usually continues the style of the character before it.
++        let fg = first
++            .col
++            .checked_sub(1)
++            .and_then(|col| view.cell(col, self.row))
++            .filter(|cell| cell.symbol != " ")
++            .or_else(|| view.cell(first.col, self.row))
++            .map_or(0, |cell| cell.fg);
++        let underline_all = self.srtt.is_some_and(|srtt| srtt > UNDERLINE_SRTT);
++        let y = origin.1.saturating_add(self.row);
++        let mut cursor_x = None;
++        for glyph in &self.pending {
++            let x = origin.0.saturating_add(glyph.col);
++            if x >= frame.width || y >= frame.height {
++                break;
++            }
++            let Some(source) = view.cell(glyph.col, self.row) else {
++                break;
++            };
++            let underline = underline_all || self.underline_at(glyph).is_some_and(|at| at <= now);
++            let index = usize::from(y) * usize::from(frame.width) + usize::from(x);
++            let Some(cell) = frame.cells.get_mut(index) else {
++                break;
++            };
++            cell.symbol.clear();
++            cell.symbol.push(glyph.ch);
++            cell.fg = fg;
++            cell.bg = source.bg;
++            cell.modifier = if underline && !glyph.erase {
++                ratatui::style::Modifier::UNDERLINED.bits()
++            } else {
++                0
++            };
++            cell.skip = false;
++            cell.hyperlink = None;
++            cursor_x = Some(origin.0.saturating_add(glyph.cursor_after()));
++        }
++        let Some(x) = cursor_x else {
++            return PredictionDraw::Nothing;
++        };
++        for col in x.saturating_sub(origin.0)..view.inner.x.saturating_add(view.inner.width) {
++            let index = usize::from(y) * usize::from(frame.width) + usize::from(origin.0 + col);
++            if let (Some(source), Some(cell)) =
++                (view.cell(col, self.row), frame.cells.get_mut(index))
++            {
++                if settled_symbol(source) != source.symbol {
++                    cell.symbol.clear();
++                    cell.symbol.push(' ');
++                }
++            }
++        }
++        let shape = view.cursor().map_or(0, |cursor| cursor.shape);
++        frame.cursor = Some(CursorState {
++            x,
++            y,
++            visible: true,
++            shape,
++        });
++        PredictionDraw::Drawn(now)
++    }
++
++    /// Records what the composed frame carries, so the next retained patch takes the full
++    /// compose path while predicted glyphs are on screen.
++    pub(crate) fn commit_draw(&mut self, draw: PredictionDraw) {
++        self.repaint = false;
++        self.drawn_at = match draw {
++            PredictionDraw::Drawn(at) => Some(at),
++            PredictionDraw::Nothing | PredictionDraw::Invalid => None,
++        };
++        if draw == PredictionDraw::Invalid {
++            self.reset();
++        }
++    }
++}
++
++/// What one compose drew; see [`PredictionEngine::draw`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum PredictionDraw {
++    Nothing,
++    /// The pane is no longer the one predicted for; every prediction is dropped.
++    Invalid,
++    Drawn(Instant),
++}
++
++enum EraseTarget {
++    Col(u16),
++    /// Nothing typed is left before the cursor.
++    InputStart,
++    Unknown,
++}
++
++/// A cell a typed character can be predicted into: a plain space with the run's background,
++/// not a wide-character continuation (empty symbol), link, or visibly styled blank.
++fn blank_cell(cell: &CellData, run_bg: u32) -> bool {
++    settled_symbol(cell) == " "
++        && !cell.skip
++        && cell.hyperlink.is_none()
++        && cell.bg == run_bg
++        && cell.modifier & VISIBLE_BLANK_MODIFIERS == 0
++        && crate::protocol::underline_style_from_modifier(cell.modifier) == 0
++}
++
++/// Dim text is an input hint that disappears once something is typed, so it counts as blank.
++fn settled_symbol(cell: &CellData) -> &str {
++    if cell.modifier & ratatui::style::Modifier::DIM.bits() != 0 {
++        " "
++    } else {
++        &cell.symbol
++    }
++}
++
++/// One single-width character that is part of typed text, not a prompt symbol or a border.
++fn is_text(symbol: &str) -> bool {
++    let mut chars = symbol.chars();
++    chars
++        .next()
++        .is_some_and(|ch| ch.is_ascii_graphic() || ch.is_alphanumeric())
++        && chars.next().is_none()
++}
++
++/// A dim cell shows both its hint and the blank it stands for.
++fn shows(view: &PredictionView<'_>, col: u16, row: u16, hash: u64) -> bool {
++    view.cell(col, row).is_some_and(|cell| {
++        symbol_hash(settled_symbol(cell)) == hash || symbol_hash(&cell.symbol) == hash
++    })
++}
++
++fn char_hash(ch: char) -> u64 {
++    symbol_hash(ch.encode_utf8(&mut [0; 4]))
++}
++
++/// FNV-1a over the symbol bytes; only compared against the same row moments later.
++fn symbol_hash(symbol: &str) -> u64 {
++    symbol.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
++        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
++    })
++}
++
++#[cfg(test)]
++#[path = "prediction_tests.rs"]
++mod tests;
+diff --git a/src/client/shell/prediction_tests.rs b/src/client/shell/prediction_tests.rs
+new file mode 100644
+index 0000000..e3156a2
+--- /dev/null
++++ b/src/client/shell/prediction_tests.rs
+@@ -0,0 +1,562 @@
++use super::*;
++
++const CONTEXT: u64 = 7;
++const INNER: SurfaceRect = SurfaceRect {
++    x: 0,
++    y: 0,
++    width: 24,
++    height: 3,
++};
++
++fn frame(lines: [&str; 3], cursor: (u16, u16)) -> FrameData {
++    let lines = lines.map(|line| format!("{line:<24}"));
++    let buffer = ratatui::buffer::Buffer::with_lines(lines);
++    FrameData::from_ratatui_buffer_with_hyperlinks(
++        &buffer,
++        Some(CursorState {
++            x: cursor.0,
++            y: cursor.1,
++            visible: true,
++            shape: 2,
++        }),
++        &[],
++    )
++}
++
++fn view(frame: &FrameData) -> PredictionView<'_> {
++    PredictionView {
++        context: CONTEXT,
++        frame,
++        inner: INNER,
++    }
++}
++
++fn ms(start: Instant, millis: u64) -> Instant {
++    start + Duration::from_millis(millis)
++}
++
++/// Types `a` at a shell prompt and lets the pane echo it after `rtt`, confirming the epoch.
++fn confirmed(
++    mode: PredictiveEchoConfig,
++    start: Instant,
++    rtt: u64,
++) -> (PredictionEngine, FrameData) {
++    let mut engine = PredictionEngine::new(mode);
++    let prompt = frame(["$", "", ""], (2, 0));
++    engine.predict(&view(&prompt), 'a', start);
++    let echoed = frame(["$ a", "", ""], (3, 0));
++    engine.reconcile(Some(&view(&echoed)), ms(start, rtt));
++    assert!(
++        engine.pending.is_empty(),
++        "the echo confirms the prediction"
++    );
++    assert_eq!(engine.epoch, Epoch::Confirmed);
++    (engine, echoed)
++}
++
++fn drawn_row(
++    engine: &PredictionEngine,
++    base: &FrameData,
++    now: Instant,
++) -> (String, PredictionDraw, Option<CursorState>) {
++    let mut composed = base.clone();
++    let draw = engine.draw(Some(&view(base)), &mut composed, (0, 0), now);
++    let row = composed.cells[..usize::from(composed.width)]
++        .iter()
++        .map(|cell| cell.symbol.as_str())
++        .collect::<String>();
++    (row.trim_end().to_owned(), draw, composed.cursor)
++}
++
++#[test]
++fn tentative_predictions_stay_hidden_until_the_pane_echoes_one() {
++    let start = Instant::now();
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Adaptive);
++    let prompt = frame(["$", "", ""], (2, 0));
++    engine.predict(&view(&prompt), 'a', start);
++
++    assert_eq!(engine.pending.len(), 1, "the prediction is tracked");
++    assert!(!engine.visible());
++    assert!(!engine.take_repaint());
++    let (row, draw, _) = drawn_row(&engine, &prompt, start);
++    assert_eq!((row.as_str(), draw), ("$", PredictionDraw::Nothing));
++
++    let echoed = frame(["$ a", "", ""], (3, 0));
++    engine.reconcile(Some(&view(&echoed)), ms(start, 40));
++    assert_eq!(engine.epoch, Epoch::Confirmed);
++    assert_eq!(engine.srtt, Some(Duration::from_millis(40)));
++
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    assert!(
++        engine.visible(),
++        "a confirmed epoch shows new predictions at once"
++    );
++    assert!(engine.take_repaint());
++    let (row, draw, cursor) = drawn_row(&engine, &echoed, ms(start, 50));
++    assert_eq!(row, "$ ab");
++    assert_eq!(draw, PredictionDraw::Drawn(ms(start, 50)));
++    assert_eq!(cursor.map(|cursor| (cursor.x, cursor.y)), Some((4, 0)));
++}
++
++#[test]
++fn always_draws_the_first_burst_once_the_cursor_is_settled() {
++    let start = Instant::now();
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++    let prompt = frame(["$", "", ""], (2, 0));
++    for (index, ch) in "abc".chars().enumerate() {
++        engine.predict(&view(&prompt), ch, ms(start, index as u64 * 10));
++    }
++    assert_eq!(drawn_row(&engine, &prompt, ms(start, 30)).0, "$ abc");
++
++    engine.unsettle(ms(start, 40));
++    engine.predict(&view(&prompt), 'd', ms(start, 50));
++    assert!(!engine.visible(), "Enter may still move the cursor");
++    engine.unsettle(ms(start, 60));
++    engine.predict(&view(&prompt), 'e', ms(start, 60) + MAX_TIMEOUT);
++    assert!(engine.visible());
++}
++
++#[test]
++fn a_dim_hint_is_replaced_by_the_first_burst() {
++    let start = Instant::now();
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++    let mut prompt = frame(["$ Try this", "", ""], (2, 0));
++    for cell in &mut prompt.cells[2..10] {
++        cell.modifier = ratatui::style::Modifier::DIM.bits();
++    }
++    engine.predict(&view(&prompt), 'a', start);
++    engine.predict(&view(&prompt), 'b', ms(start, 10));
++    assert_eq!(drawn_row(&engine, &prompt, ms(start, 20)).0, "$ ab");
++
++    let echoed = frame(["$ a", "", ""], (3, 0));
++    engine.reconcile(Some(&view(&echoed)), ms(start, 40));
++    assert_eq!(drawn_row(&engine, &echoed, ms(start, 50)).0, "$ ab");
++}
++
++#[test]
++fn password_prompt_that_never_echoes_never_draws() {
++    let start = Instant::now();
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Adaptive);
++    let prompt = frame(["Password:", "", ""], (10, 0));
++    for (index, ch) in "hunter".chars().enumerate() {
++        let now = ms(start, index as u64 * 30);
++        engine.predict(&view(&prompt), ch, now);
++        engine.reconcile(Some(&view(&prompt)), now);
++        assert!(!engine.visible());
++        let (row, draw, _) = drawn_row(&engine, &prompt, now);
++        assert_eq!((row.as_str(), draw), ("Password:", PredictionDraw::Nothing));
++    }
++    assert!(!engine.pending.is_empty());
++    let expiry = engine.deadline().expect("pending predictions expire");
++    assert!(
++        !engine.tick(expiry),
++        "nothing was drawn, so nothing needs a repaint"
++    );
++    assert!(engine.pending.is_empty(), "unechoed predictions expire");
++}
++
++#[test]
++fn delayed_echo_confirms_then_later_keys_draw_immediately_and_underlined() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Adaptive, start, 120);
++    engine.predict(&view(&echoed), 'b', ms(start, 130));
++    engine.predict(&view(&echoed), 'c', ms(start, 140));
++    assert!(
++        engine.visible(),
++        "a 120ms echo is slow enough for adaptive mode"
++    );
++    let mut composed = echoed.clone();
++    engine.draw(Some(&view(&echoed)), &mut composed, (0, 0), ms(start, 140));
++    for col in [3, 4] {
++        let cell = &composed.cells[col];
++        assert_ne!(
++            cell.modifier & ratatui::style::Modifier::UNDERLINED.bits(),
++            0,
++            "slow links underline unconfirmed glyphs"
++        );
++    }
++    assert_eq!(composed.cells[3].symbol, "b");
++    assert_eq!(composed.cells[4].symbol, "c");
++
++    // The pane echoes `b` only: it is confirmed and `c` keeps waiting.
++    let partial = frame(["$ ab", "", ""], (4, 0));
++    engine.reconcile(Some(&view(&partial)), ms(start, 250));
++    assert_eq!(engine.pending.len(), 1);
++    assert_eq!(engine.pending[0].ch, 'c');
++}
++
++#[test]
++fn adaptive_mode_hides_predictions_on_a_fast_link() {
++    let start = Instant::now();
++    let (mut adaptive, echoed) = confirmed(PredictiveEchoConfig::Adaptive, start, 10);
++    adaptive.predict(&view(&echoed), 'b', ms(start, 20));
++    assert!(!adaptive.visible());
++    assert_eq!(
++        drawn_row(&adaptive, &echoed, ms(start, 20)).1,
++        PredictionDraw::Nothing
++    );
++
++    let (mut always, echoed) = confirmed(PredictiveEchoConfig::Always, start, 10);
++    always.predict(&view(&echoed), 'b', ms(start, 20));
++    assert!(always.visible());
++    let mut composed = echoed.clone();
++    always.draw(Some(&view(&echoed)), &mut composed, (0, 0), ms(start, 20));
++    assert_eq!(
++        composed.cells[3].modifier, 0,
++        "a fresh glyph on a fast link is not underlined"
++    );
++}
++
++#[test]
++fn a_different_echo_clears_every_prediction_and_starts_a_tentative_epoch() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    engine.predict(&view(&echoed), 'c', ms(start, 50));
++    let wrong = frame(["$ ax", "", ""], (4, 0));
++    engine.reconcile(Some(&view(&wrong)), ms(start, 90));
++    assert!(engine.pending.is_empty());
++    assert_eq!(engine.epoch, Epoch::Tentative);
++
++    engine.predict(&view(&wrong), 'd', ms(start, 100));
++    assert!(
++        !engine.visible(),
++        "the next prediction waits for a new echo"
++    );
++}
++
++#[test]
++fn cursor_leaving_the_predicted_row_clears_predictions() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    let moved = frame(["$ a", "", ""], (0, 1));
++    engine.reconcile(Some(&view(&moved)), ms(start, 60));
++    assert!(engine.pending.is_empty());
++    assert_eq!(engine.epoch, Epoch::Tentative);
++}
++
++#[test]
++fn a_scrolled_or_shifted_row_clears_predictions() {
++    let start = Instant::now();
++    for changed in [
++        // Output scrolled the screen: the cursor row now holds other text.
++        frame(["ls", "$ a", ""], (3, 0)),
++        // Text right of the cursor moved, as an insertion would.
++        frame(["$ a      zz", "", ""], (3, 0)),
++    ] {
++        let (mut engine, _) = confirmed(PredictiveEchoConfig::Always, start, 40);
++        let prompt = frame(["$ a", "", ""], (3, 0));
++        engine.predict(&view(&prompt), 'b', ms(start, 50));
++        engine.reconcile(Some(&view(&changed)), ms(start, 60));
++        assert!(engine.pending.is_empty());
++        assert_eq!(engine.epoch, Epoch::Tentative);
++    }
++}
++
++#[test]
++fn unchanged_surfaces_keep_predictions_waiting() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    engine.reconcile(Some(&view(&echoed)), ms(start, 60));
++    assert_eq!(engine.pending.len(), 1);
++    assert!(engine.visible());
++}
++
++#[test]
++fn drawn_predictions_expire_and_request_a_repaint_without_server_output() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    let mut composed = echoed.clone();
++    let draw = engine.draw(Some(&view(&echoed)), &mut composed, (0, 0), ms(start, 50));
++    engine.commit_draw(draw);
++    engine.take_repaint();
++
++    let expiry = ms(start, 50) + SILENT_TIMEOUT;
++    assert!(engine.deadline().is_some_and(|deadline| deadline <= expiry));
++    engine.tick(expiry - Duration::from_millis(1));
++    assert!(
++        !engine.pending.is_empty(),
++        "nothing expires before the timeout"
++    );
++    assert!(engine.tick(expiry), "the drawn glyph must be erased");
++    assert!(engine.pending.is_empty());
++    assert_eq!(engine.epoch, Epoch::Tentative);
++}
++
++#[test]
++fn timeout_follows_the_measured_round_trip_within_bounds() {
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++    assert_eq!(
++        engine.timeout(),
++        MAX_TIMEOUT,
++        "unknown links wait for the slowest echo"
++    );
++    engine.srtt = Some(Duration::from_millis(300));
++    assert_eq!(engine.settle_time(), Duration::from_millis(650));
++    assert_eq!(engine.timeout(), Duration::from_millis(1300));
++    engine.srtt = Some(Duration::from_secs(2));
++    assert_eq!(engine.timeout(), MAX_TIMEOUT);
++}
++
++#[test]
++fn unpredictable_input_resets_and_erases_drawn_predictions() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    let mut composed = echoed.clone();
++    let draw = engine.draw(Some(&view(&echoed)), &mut composed, (0, 0), ms(start, 50));
++    engine.commit_draw(draw);
++    engine.take_repaint();
++
++    engine.reset();
++    assert!(engine.pending.is_empty());
++    assert_eq!(engine.epoch, Epoch::Tentative);
++    assert!(engine.take_repaint(), "the drawn glyph must be erased");
++}
++
++#[test]
++fn context_change_invalidates_predictions() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    let other = PredictionView {
++        context: CONTEXT + 1,
++        frame: &echoed,
++        inner: INNER,
++    };
++    let mut composed = echoed.clone();
++    assert_eq!(
++        engine.draw(Some(&other), &mut composed, (0, 0), ms(start, 50)),
++        PredictionDraw::Invalid
++    );
++    engine.reconcile(None, ms(start, 60));
++    assert!(
++        engine.pending.is_empty(),
++        "an ineligible pane drops predictions"
++    );
++}
++
++#[test]
++fn only_plain_blank_cells_inside_the_pane_accept_predictions() {
++    let start = Instant::now();
++    let cases: Vec<(&str, FrameData, char)> = vec![
++        ("non-printable", frame(["$", "", ""], (2, 0)), '\t'),
++        ("double-width", frame(["$", "", ""], (2, 0)), '漢'),
++        ("non-blank target", frame(["$ hint", "", ""], (2, 0)), 'a'),
++        ("last column", frame(["$", "", ""], (23, 0)), 'a'),
++        ("outside the pane", frame(["$", "", ""], (24, 0)), 'a'),
++        (
++            "wide continuation",
++            {
++                let mut frame = frame(["$", "", ""], (2, 0));
++                frame.cells[2].symbol.clear();
++                frame
++            },
++            'a',
++        ),
++        (
++            "hidden cursor",
++            {
++                let mut frame = frame(["$", "", ""], (2, 0));
++                frame.cursor.as_mut().unwrap().visible = false;
++                frame
++            },
++            'a',
++        ),
++        (
++            "visibly styled blank",
++            {
++                let mut frame = frame(["$", "", ""], (2, 0));
++                frame.cells[2].modifier = ratatui::style::Modifier::REVERSED.bits();
++                frame
++            },
++            'a',
++        ),
++    ];
++    for (name, frame, ch) in cases {
++        let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++        engine.predict(&view(&frame), ch, start);
++        assert!(engine.pending.is_empty(), "{name} must not be predicted");
++    }
++
++    // A run stops where the background changes, so predictions never paint over a box edge.
++    let mut boxed = frame(["$", "", ""], (2, 0));
++    boxed.cells[3].bg = 0x0200_00ff;
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++    engine.predict(&view(&boxed), 'a', start);
++    engine.predict(&view(&boxed), 'b', start);
++    assert_eq!(engine.pending.len(), 1, "the second key ends the run");
++    assert!(engine.sealed);
++}
++
++#[test]
++fn off_mode_records_nothing() {
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Off);
++    let prompt = frame(["$", "", ""], (2, 0));
++    engine.predict(&view(&prompt), 'a', Instant::now());
++    assert!(engine.is_idle());
++    assert_eq!(engine.deadline(), None);
++}
++
++#[test]
++fn held_backspace_erases_at_once_and_stops_at_the_prompt() {
++    let start = Instant::now();
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++    let line = frame(["$ a b", "", ""], (5, 0));
++    let expected = ["$ a", "$ a", "$", "$", "$"];
++    for (index, expected) in expected.into_iter().enumerate() {
++        engine.predict_erase(&view(&line), ms(start, index as u64 * 30));
++        let (row, _, cursor) = drawn_row(&engine, &line, ms(start, 150));
++        assert_eq!(row, expected);
++        let x = [4, 3, 2, 2, 2][index];
++        assert_eq!(cursor.map(|cursor| cursor.x), Some(x));
++    }
++    for (row, x) in [("$ a", 4), ("$ a", 3), ("$", 2)] {
++        engine.reconcile(Some(&view(&frame([row, "", ""], (x, 0)))), ms(start, 300));
++        assert_eq!(engine.epoch, Epoch::Confirmed);
++    }
++    assert!(engine.pending.is_empty());
++}
++
++#[test]
++fn a_corrected_typo_stays_on_screen_through_every_echo() {
++    let start = Instant::now();
++    let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++    let prompt = frame(["$ a", "", ""], (3, 0));
++    engine.predict(&view(&prompt), 'x', start);
++    engine.predict_erase(&view(&prompt), start);
++    engine.predict(&view(&prompt), 'b', start);
++    engine.predict(&view(&prompt), 'c', start);
++    for (row, x) in [("$ ax", 4), ("$ a", 3), ("$ ab", 4)] {
++        let echo = frame([row, "", ""], (x, 0));
++        engine.reconcile(Some(&view(&echo)), ms(start, 300));
++        assert_eq!(drawn_row(&engine, &echo, ms(start, 300)).0, "$ abc");
++    }
++    engine.reconcile(
++        Some(&view(&frame(["$ abc", "", ""], (5, 0)))),
++        ms(start, 310),
++    );
++    assert!(engine.pending.is_empty());
++}
++
++#[test]
++fn a_typo_erased_before_the_pane_drew_it_settles_without_an_echo() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'x', ms(start, 50));
++    engine.predict_erase(&view(&echoed), ms(start, 60));
++    engine.tick(ms(start, 1500));
++    assert_eq!(engine.pending.len(), 2, "both may still be on their way");
++    engine.tick(ms(start, 50) + SILENT_TIMEOUT);
++    assert!(engine.pending.is_empty());
++    assert_eq!(engine.epoch, Epoch::Confirmed);
++}
++
++#[test]
++fn erasing_is_not_predicted_inside_text_or_into_a_prompt() {
++    let start = Instant::now();
++    for (row, x) in [
++        ("$ abc", 3),
++        ("$", 2),
++        ("\u{276f}\u{a0}", 2),
++        ("\u{1f600}", 2),
++    ] {
++        let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++        engine.predict_erase(&view(&frame([row, "", ""], (x, 0))), start);
++        assert!(engine.pending.is_empty(), "{row:?}");
++    }
++}
++
++#[test]
++fn fast_typing_is_confirmed_while_cells_run_ahead_of_the_cursor() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    for ch in "bcd".chars() {
++        engine.predict(&view(&echoed), ch, ms(start, 50));
++    }
++    for (row, x, left) in [("$ abc", 4, 2), ("$ abcd", 5, 1)] {
++        engine.reconcile(Some(&view(&frame([row, "", ""], (x, 0)))), ms(start, 90));
++        assert_eq!(engine.pending.len(), left);
++    }
++}
++
++#[test]
++fn unknown_input_keeps_typed_text_on_screen_until_it_is_echoed() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    engine.predict(&view(&echoed), 'c', ms(start, 50));
++    engine.seal(ms(start, 60));
++    engine.predict(&view(&echoed), 'd', ms(start, 70));
++    assert_eq!(drawn_row(&engine, &echoed, ms(start, 80)).0, "$ abc");
++
++    let echo = frame(["$ ab", "", ""], (4, 0));
++    engine.reconcile(Some(&view(&echo)), ms(start, 90));
++    assert_eq!(drawn_row(&engine, &echo, ms(start, 90)).0, "$ abc");
++    engine.reconcile(
++        Some(&view(&frame(["$ abc", "", ""], (5, 0)))),
++        ms(start, 95),
++    );
++    assert!(engine.pending.is_empty() && !engine.sealed);
++    assert_eq!(engine.epoch, Epoch::Tentative);
++}
++
++#[test]
++fn a_word_is_erased_at_once_unless_it_has_punctuation() {
++    let start = Instant::now();
++    for (row, x, expected) in [
++        ("$ one two", 9, "$ one"),
++        ("$ one two ", 10, "$ one"),
++        ("$ one", 5, "$"),
++        ("$ a/b", 5, "$ a/b"),
++        ("$", 2, "$"),
++    ] {
++        let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++        let line = frame([row, "", ""], (x, 0));
++        engine.predict_erase_word(&view(&line), start);
++        assert_eq!(drawn_row(&engine, &line, start).0, expected, "{row:?}");
++    }
++}
++
++#[test]
++fn predictions_follow_a_word_that_wraps_or_scrolls() {
++    let start = Instant::now();
++    for (surface, row, expected) in [
++        (frame(["$ one", "  two", ""], (5, 1)), 1, "  twoxy"),
++        (frame(["out", "$ one two", ""], (9, 1)), 1, "$ one twoxy"),
++    ] {
++        let mut engine = PredictionEngine::new(PredictiveEchoConfig::Always);
++        let line = frame(["$ one t", "", ""], (7, 0));
++        for ch in "woxy".chars() {
++            engine.predict(&view(&line), ch, start);
++        }
++        engine.reconcile(Some(&view(&surface)), ms(start, 40));
++        assert_eq!(engine.pending.len(), 2);
++        let mut composed = surface.clone();
++        engine.draw(Some(&view(&surface)), &mut composed, (0, 0), ms(start, 40));
++        let width = usize::from(composed.width);
++        let drawn: String = composed.cells[row * width..(row + 1) * width]
++            .iter()
++            .map(|cell| cell.symbol.as_str())
++            .collect();
++        assert_eq!(drawn.trim_end(), expected);
++    }
++}
++
++#[test]
++fn a_stalled_connection_keeps_text_and_a_pane_that_ignores_it_does_not() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
++    engine.predict(&view(&echoed), 'b', ms(start, 50));
++    engine.tick(ms(start, 3000));
++    engine.reconcile(Some(&view(&echoed)), ms(start, 3000));
++    assert!(engine.visible(), "late updates may still be catching up");
++
++    for at in [3100, 3200, 3300, 3400] {
++        engine.reconcile(Some(&view(&echoed)), ms(start, at));
++    }
++    assert!(engine.pending.is_empty(), "the pane answers without it");
++}
+diff --git a/src/client/shell/predictive_echo.rs b/src/client/shell/predictive_echo.rs
+new file mode 100644
+index 0000000..5c08bfb
+--- /dev/null
++++ b/src/client/shell/predictive_echo.rs
+@@ -0,0 +1,224 @@
++//! Connects the pure prediction engine to the client shell: which input may be predicted,
++//! which pane it applies to, and when the composed frame carries predicted glyphs.
++
++use std::hash::{Hash, Hasher};
++
++use super::prediction::{PredictionDraw, PredictionEngine, PredictionView};
++use super::*;
++
++enum PredictionInput {
++    Char(char),
++    Backspace(u16),
++    EraseWord,
++    /// Key releases neither type nor move anything.
++    Ignore,
++    Unpredictable,
++}
++
++fn classify_input(
++    event: &ClientPaneInputEvent,
++    excluded_key: Option<crate::config::KeyCombo>,
++) -> PredictionInput {
++    match event {
++        ClientPaneInputEvent::Key {
++            kind: crate::protocol::ClientKeyKind::Release,
++            ..
++        } => PredictionInput::Ignore,
++        ClientPaneInputEvent::Key {
++            code: crate::protocol::ClientKeyCode::Backspace,
++            modifiers: 0,
++            repeat_count,
++            ..
++        } => PredictionInput::Backspace((*repeat_count).max(1)),
++        ClientPaneInputEvent::Key {
++            code,
++            modifiers,
++            repeat_count: 0..=1,
++            ..
++        } if matches!(
++            (
++                code,
++                crossterm::event::KeyModifiers::from_bits_truncate(*modifiers)
++            ),
++            (
++                crate::protocol::ClientKeyCode::Backspace,
++                crossterm::event::KeyModifiers::ALT
++            ) | (
++                crate::protocol::ClientKeyCode::Char('w'),
++                crossterm::event::KeyModifiers::CONTROL
++            )
++        ) =>
++        {
++            PredictionInput::EraseWord
++        }
++        ClientPaneInputEvent::Key {
++            kind: crate::protocol::ClientKeyKind::Press,
++            modifiers,
++            repeat_count,
++            generated_text: Some(text),
++            ..
++        } if *repeat_count <= 1
++            && crossterm::event::KeyModifiers::from_bits_truncate(*modifiers)
++                .difference(crossterm::event::KeyModifiers::SHIFT)
++                .is_empty()
++            && !excluded_key.is_some_and(|combo| {
++                matches!(
++                    event.to_raw_input_event(),
++                    crate::raw_input::RawInputEvent::Key(key)
++                        if crate::config::terminal_key_matches_combo(&key, combo)
++                )
++            }) =>
++        {
++            single_char(text)
++        }
++        ClientPaneInputEvent::TextCommit(text) => single_char(text),
++        _ => PredictionInput::Unpredictable,
++    }
++}
++
++fn single_char(text: &str) -> PredictionInput {
++    let mut chars = text.chars();
++    match (chars.next(), chars.next()) {
++        (Some(ch), None) => PredictionInput::Char(ch),
++        _ => PredictionInput::Unpredictable,
++    }
++}
++
++impl ClientShellState {
++    /// The focused pane's authoritative surface while typed text may be predicted for it.
++    fn prediction_view(&self) -> Option<PredictionView<'_>> {
++        if (!self.config.remote_session && self.active_endpoint_id.is_local())
++            || self.mode != ClientShellMode::Terminal
++            || self.overlay.is_some()
++            || self.popup_pending
++            || self.popup_terminal_id.is_some()
++            || self.copy_mode.is_some()
++            || self.pending_pane_surface.is_some()
++            || self.pane_surface_generation != self.active_snapshot_generation
++            || !self.endpoint_is_online(&self.active_endpoint_id)
++        {
++            return None;
++        }
++        let snapshot = self.snapshot.as_deref()?;
++        let surface = self.pane_surface.as_ref()?;
++        if snapshot.revision != surface.projection_revision || surface.popup.is_some() {
++            return None;
++        }
++        let pane_id = snapshot.focused_pane_id.as_deref()?;
++        let pane = surface
++            .panes
++            .iter()
++            .find(|pane| pane.focused && pane.pane_id == pane_id)?;
++        if pane
++            .scroll
++            .is_some_and(|scroll| scroll.offset_from_bottom != 0)
++            || self.pane_scroll_targets.contains_key(pane_id)
++        {
++            return None;
++        }
++        let mut context = std::collections::hash_map::DefaultHasher::new();
++        self.active_endpoint_id.hash(&mut context);
++        self.active_snapshot_generation.hash(&mut context);
++        surface.boot_id.hash(&mut context);
++        pane_id.hash(&mut context);
++        pane.alternate_screen_active.hash(&mut context);
++        let inner = pane.inner_rect;
++        (inner.x, inner.y, inner.width, inner.height).hash(&mut context);
++        self.last_composed_size.hash(&mut context);
++        Some(PredictionView {
++            context: context.finish(),
++            frame: &surface.frame,
++            inner,
++        })
++    }
++
++    fn with_prediction<R>(
++        &mut self,
++        f: impl FnOnce(&mut PredictionEngine, Option<PredictionView<'_>>) -> R,
++    ) -> R {
++        let mut engine = std::mem::take(&mut self.prediction);
++        let result = f(&mut engine, self.prediction_view());
++        self.prediction = engine;
++        result
++    }
++
++    /// Records pane or popup input that was written to the endpoint.
++    pub(crate) fn observe_sent_input(&mut self, request: &ClientMessage, now: std::time::Instant) {
++        if !self.prediction.enabled() {
++            return;
++        }
++        let (pane_id, events) = match request {
++            ClientMessage::ClientShellPaneInput { pane_id, events } => (pane_id, events),
++            ClientMessage::ClientShellPopupInput { .. } => {
++                self.prediction.reset();
++                return;
++            }
++            _ => return,
++        };
++        let excluded_key = self.config.prediction_excluded_key;
++        let focused = self
++            .snapshot
++            .as_deref()
++            .and_then(|snapshot| snapshot.focused_pane_id.as_deref())
++            == Some(pane_id.as_str());
++        self.with_prediction(|engine, view| {
++            for event in events {
++                match (classify_input(event, excluded_key), view.as_ref()) {
++                    (PredictionInput::Ignore, _) => {}
++                    (PredictionInput::Char(ch), Some(view)) if focused => {
++                        engine.predict(view, ch, now);
++                    }
++                    (PredictionInput::Backspace(count), Some(view)) if focused => {
++                        for _ in 0..count {
++                            engine.predict_erase(view, now);
++                        }
++                    }
++                    (PredictionInput::EraseWord, Some(view)) if focused => {
++                        engine.predict_erase_word(view, now);
++                    }
++                    _ => engine.seal(now),
++                }
++            }
++        });
++    }
++
++    /// Input that was meant for a pane but was not sent cannot be echoed.
++    pub(crate) fn discard_predictions(&mut self) {
++        self.prediction.reset();
++    }
++
++    /// Whether predicted glyphs appeared or disappeared without a surface update. The next
++    /// compose draws the current predictions and clears this.
++    pub(crate) fn prediction_repaint_pending(&self) -> bool {
++        self.prediction.repaint_pending()
++    }
++
++    pub(super) fn reconcile_predictions(&mut self, now: std::time::Instant) {
++        if self.prediction.is_idle() {
++            return;
++        }
++        self.with_prediction(|engine, view| engine.reconcile(view.as_ref(), now));
++    }
++
++    pub(crate) fn tick_predictions(&mut self, now: std::time::Instant) -> bool {
++        !self.prediction.is_idle() && self.prediction.tick(now)
++    }
++
++    /// A retained patch cannot be blitted while the presented frame carries predictions, or
++    /// when it made tentative predictions visible.
++    pub(super) fn predictions_need_compose(&self) -> bool {
++        self.prediction.drawn() || self.prediction.visible()
++    }
++
++    pub(super) fn draw_predictions(&self, frame: &mut FrameData, area: Rect) -> PredictionDraw {
++        if self.prediction.is_idle() {
++            return PredictionDraw::Nothing;
++        }
++        self.prediction.draw(
++            self.prediction_view().as_ref(),
++            frame,
++            (area.x, area.y),
++            std::time::Instant::now(),
++        )
++    }
++}
+diff --git a/src/client/shell/state.rs b/src/client/shell/state.rs
+index 5a73292..297e48e 100644
+--- a/src/client/shell/state.rs
++++ b/src/client/shell/state.rs
+@@ -51,6 +51,11 @@ pub(crate) struct ClientShellConfig {
+     pub(super) preferences: preferences::ClientChromePreferences,
+     pub(super) startup_config_diagnostic: Option<String>,
+     pub(super) startup_onboarding: bool,
++    pub(super) predictive_echo: crate::config::PredictiveEchoConfig,
++    /// The local image paste shortcut is never predicted, even when bound to a plain key.
++    pub(super) prediction_excluded_key: Option<crate::config::KeyCombo>,
++    /// `herdr --remote`: every endpoint, Local included, is across a network link.
++    pub(super) remote_session: bool,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -895,6 +900,8 @@ pub(crate) struct ClientShellState {
+     pub(super) last_composed_size: Option<(u16, u16)>,
+     pub(super) last_composed_at: Option<std::time::Instant>,
+     pub(super) selection_repaint_deadline: Option<std::time::Instant>,
++    /// Predictive local echo for the focused remote pane; client presentation state only.
++    pub(super) prediction: super::prediction::PredictionEngine,
+     pub(super) hits: ShellHitMap,
+     pub(super) endpoints: Vec<ClientShellEndpoint>,
+     pub(super) active_endpoint_id: ClientEndpointId,
+@@ -1029,8 +1036,10 @@ impl ClientShellState {
+                 .or_default()
+                 .extend(saved.collapsed_groups);
+         }
++        let prediction = super::prediction::PredictionEngine::new(config.predictive_echo);
+         Self {
+             machine_diagnostics: Default::default(),
++            prediction,
+             config,
+             snapshot: None,
+             active_snapshot_generation: None,
+@@ -1807,6 +1816,7 @@ impl ClientShellState {
+         self.invalidate_link_hover();
+         self.resume_mobile_switcher_if_ready();
+         self.reconcile_input_source();
++        self.reconcile_predictions(std::time::Instant::now());
+     }
+ 
+     pub(crate) fn tick_popup_pending(&mut self, now: std::time::Instant) {
+@@ -1883,6 +1893,7 @@ impl ClientShellState {
+         self.selection_autoscroll_deadline
+             .into_iter()
+             .chain(self.selection_repaint_deadline)
++            .chain(self.prediction.deadline())
+             .min()
+             .map(|deadline| deadline.saturating_duration_since(now).min(default))
+             .unwrap_or(default)
+diff --git a/src/client/shell/surface_patch.rs b/src/client/shell/surface_patch.rs
+index 6c829ac..d654bc0 100644
+--- a/src/client/shell/surface_patch.rs
++++ b/src/client/shell/surface_patch.rs
+@@ -245,6 +245,13 @@ impl ClientShellState {
+             }
+             self.invalidate_link_hover();
+             self.reconcile_input_source();
++            self.reconcile_predictions(std::time::Instant::now());
++            if self.predictions_need_compose() {
++                // Predicted glyphs on screen, or ones this patch made visible by confirming
++                // the epoch, are only drawn or erased by a full compose.
++                crate::render_prof::event("client_surface_patch.fallback.prediction");
++                return ClientPaneSurfacePatchOutcome::Applied(None);
++            }
+         } else {
+             let mut next = current.clone();
+             if !apply_patch_to_surface(&mut next, &patch) {
+diff --git a/src/client/shell/tests/mod.rs b/src/client/shell/tests/mod.rs
+index 05bfc26..0bd36fa 100644
+--- a/src/client/shell/tests/mod.rs
++++ b/src/client/shell/tests/mod.rs
+@@ -261,4 +261,5 @@ mod link_hover;
+ mod mobile;
+ mod mouse_selection;
+ mod popup_focus_projection;
++mod predictive_echo;
+ mod startup_overlays;
+diff --git a/src/client/shell/tests/predictive_echo.rs b/src/client/shell/tests/predictive_echo.rs
+new file mode 100644
+index 0000000..6bd2373
+--- /dev/null
++++ b/src/client/shell/tests/predictive_echo.rs
+@@ -0,0 +1,238 @@
++use super::*;
++use crate::config::PredictiveEchoConfig;
++
++const COLS: u16 = 100;
++const ROWS: u16 = 30;
++
++fn prompt_surface() -> PaneSurfaceFrame {
++    let mut surface = surface();
++    let buffer = Buffer::with_lines([format!("{:<20}", "$"), " ".repeat(20)]);
++    surface.frame = FrameData::from_ratatui_buffer_with_hyperlinks(
++        &buffer,
++        Some(crate::protocol::CursorState {
++            x: 2,
++            y: 0,
++            visible: true,
++            shape: 2,
++        }),
++        &[],
++    );
++    let rect = SurfaceRect {
++        x: 0,
++        y: 0,
++        width: 20,
++        height: 2,
++    };
++    surface.panes[0].rect = rect;
++    surface.panes[0].inner_rect = rect;
++    surface
++}
++
++fn predicting_state(mode: PredictiveEchoConfig, remote_session: bool) -> ClientShellState {
++    let mut config = ClientShellConfig::from_config(&Config::default());
++    config.predictive_echo = mode;
++    let mut state = ClientShellState::new(config.with_remote_session(remote_session));
++    state.set_snapshot(Box::new(snapshot()));
++    state.set_pane_surface(prompt_surface());
++    state.compose(COLS, ROWS).expect("initial frame");
++    state
++}
++
++fn text(ch: char) -> ClientMessage {
++    ClientMessage::ClientShellPaneInput {
++        pane_id: "pane_1".into(),
++        events: vec![ClientPaneInputEvent::TextCommit(ch.to_string())],
++    }
++}
++
++fn echo_patch(
++    state: &ClientShellState,
++    col: u16,
++    symbol: &str,
++) -> crate::protocol::PaneSurfacePatch {
++    let current = state.pane_surface.as_ref().expect("surface");
++    let mut pane = current.panes[0].clone();
++    pane.content_revision += 1;
++    crate::protocol::PaneSurfacePatch {
++        boot_id: "boot-1".into(),
++        projection_revision: 1,
++        base_surface_revision: current.surface_revision,
++        surface_revision: current.surface_revision + 1,
++        rows: vec![crate::protocol::PaneSurfacePatchRow {
++            x: col,
++            y: 0,
++            cells: vec![crate::protocol::CellData {
++                symbol: symbol.into(),
++                fg: 0,
++                bg: 0,
++                modifier: 0,
++                skip: false,
++                hyperlink: None,
++            }],
++        }],
++        panes: vec![pane],
++        cursor: Some(crate::protocol::CursorState {
++            x: col + 1,
++            y: 0,
++            visible: true,
++            shape: 2,
++        }),
++    }
++}
++
++fn pane_cell(frame: &FrameData, state: &ClientShellState, col: u16) -> crate::protocol::CellData {
++    let area = state.layout(COLS, ROWS).pane_surface;
++    frame.cells[usize::from(area.y) * usize::from(frame.width) + usize::from(area.x + col)].clone()
++}
++
++#[test]
++fn confirmed_keystroke_is_drawn_in_the_frame_and_a_mismatching_patch_erases_it() {
++    let mut state = predicting_state(PredictiveEchoConfig::Always, true);
++    let area = state.layout(COLS, ROWS).pane_surface;
++
++    // After Enter, the first key is tracked but hidden until the pane echoes it.
++    state.prediction.unsettle(std::time::Instant::now());
++    state.observe_sent_input(&text('a'), std::time::Instant::now());
++    assert!(!state.prediction_repaint_pending());
++    let echo = echo_patch(&state, 2, "a");
++    assert!(
++        matches!(
++            state.apply_pane_surface_patch(echo),
++            ClientPaneSurfacePatchOutcome::Applied(Some(_))
++        ),
++        "nothing predicted is on screen, so the echo keeps the fast path"
++    );
++
++    // The epoch is confirmed: the next key is drawn before any echo arrives. Drive it
++    // through the real input path.
++    let outcome = state.handle_input_bytes(b"b");
++    for request in &outcome.requests {
++        state.observe_sent_input(request, std::time::Instant::now());
++    }
++    assert!(
++        state.prediction_repaint_pending(),
++        "a visible prediction repaints"
++    );
++    let frame = state.compose(COLS, ROWS).expect("predicted frame").frame;
++    assert_eq!(pane_cell(&frame, &state, 2).symbol, "a");
++    assert_eq!(pane_cell(&frame, &state, 3).symbol, "b");
++    assert_eq!(
++        frame.cursor.as_ref().map(|cursor| (cursor.x, cursor.y)),
++        Some((area.x + 4, area.y)),
++        "the cursor follows the predicted text"
++    );
++    assert_eq!(
++        state.pane_surface.as_ref().unwrap().frame.cells[3].symbol,
++        " ",
++        "predictions never enter the authoritative surface"
++    );
++
++    // The pane printed something else: the patch cannot be blitted over the predicted
++    // glyph, and the recomposed frame shows only the authoritative cell.
++    let mismatch = echo_patch(&state, 3, "x");
++    assert!(matches!(
++        state.apply_pane_surface_patch(mismatch),
++        ClientPaneSurfacePatchOutcome::Applied(None)
++    ));
++    let frame = state
++        .compose(COLS, ROWS)
++        .expect("authoritative frame")
++        .frame;
++    assert_eq!(pane_cell(&frame, &state, 3).symbol, "x");
++    assert_eq!(
++        frame.cursor.as_ref().map(|cursor| (cursor.x, cursor.y)),
++        Some((area.x + 4, area.y))
++    );
++    assert!(state.prediction.is_idle());
++
++    // With nothing drawn, retained patches take the fast path again.
++    let next = echo_patch(&state, 4, "y");
++    assert!(matches!(
++        state.apply_pane_surface_patch(next),
++        ClientPaneSurfacePatchOutcome::Applied(Some(_))
++    ));
++}
++
++#[test]
++fn predictions_apply_only_to_plain_text_for_the_focused_remote_terminal() {
++    fn predicted(state: &mut ClientShellState, request: &ClientMessage) -> bool {
++        state.observe_sent_input(request, std::time::Instant::now());
++        !state.prediction.is_idle()
++    }
++    let key = |modifiers: crossterm::event::KeyModifiers| ClientMessage::ClientShellPaneInput {
++        pane_id: "pane_1".into(),
++        events: vec![ClientPaneInputEvent::from_terminal_key(
++            crate::input::TerminalKey::new(KeyCode::Char('a'), modifiers)
++                .with_generated_text(Some("a".into())),
++        )
++        .unwrap()],
++    };
++
++    let mut state = predicting_state(PredictiveEchoConfig::Always, true);
++    assert!(predicted(&mut state, &key(KeyModifiers::NONE)));
++    assert!(predicted(&mut state, &key(KeyModifiers::SHIFT)));
++
++    for request in [
++        key(KeyModifiers::ALT),
++        key(KeyModifiers::CONTROL),
++        ClientMessage::ClientShellPaneInput {
++            pane_id: "pane_1".into(),
++            events: vec![ClientPaneInputEvent::Paste("a".into())],
++        },
++        ClientMessage::ClientShellPaneInput {
++            pane_id: "pane_1".into(),
++            events: vec![ClientPaneInputEvent::TextCommit("ab".into())],
++        },
++        ClientMessage::ClientShellPaneInput {
++            pane_id: "pane_2".into(),
++            events: vec![ClientPaneInputEvent::TextCommit("a".into())],
++        },
++    ] {
++        let mut state = predicting_state(PredictiveEchoConfig::Always, true);
++        assert!(!predicted(&mut state, &request), "{request:?}");
++    }
++
++    let mut local = predicting_state(PredictiveEchoConfig::Always, false);
++    assert!(
++        !predicted(&mut local, &text('a')),
++        "a Local endpoint is not remote"
++    );
++
++    let mut off = predicting_state(PredictiveEchoConfig::Off, true);
++    assert!(!predicted(&mut off, &text('a')));
++
++    let mut prefix = predicting_state(PredictiveEchoConfig::Always, true);
++    prefix.mode = ClientShellMode::Prefix;
++    assert!(!predicted(&mut prefix, &text('a')));
++
++    let mut overlay = predicting_state(PredictiveEchoConfig::Always, true);
++    overlay.overlay = Some(ClientShellOverlay::Onboarding);
++    assert!(!predicted(&mut overlay, &text('a')));
++
++    let mut scrolled = predicting_state(PredictiveEchoConfig::Always, true);
++    let mut surface = prompt_surface();
++    surface.surface_revision = 2;
++    surface.panes[0].scroll = Some(crate::protocol::PaneSurfaceScrollMetrics {
++        offset_from_bottom: 3,
++        max_offset_from_bottom: 10,
++        viewport_rows: 2,
++    });
++    scrolled.set_pane_surface(surface);
++    assert!(!predicted(&mut scrolled, &text('a')));
++}
++
++#[test]
++fn leaving_terminal_mode_drops_drawn_predictions_at_the_next_compose() {
++    let mut state = predicting_state(PredictiveEchoConfig::Always, true);
++    state.observe_sent_input(&text('a'), std::time::Instant::now());
++    let echo = echo_patch(&state, 2, "a");
++    state.apply_pane_surface_patch(echo);
++    state.observe_sent_input(&text('b'), std::time::Instant::now());
++    let frame = state.compose(COLS, ROWS).expect("predicted frame").frame;
++    assert_eq!(pane_cell(&frame, &state, 3).symbol, "b");
++
++    state.mode = ClientShellMode::Navigate;
++    let frame = state.compose(COLS, ROWS).expect("navigate frame").frame;
++    assert_ne!(pane_cell(&frame, &state, 3).symbol, "b");
++    assert!(state.prediction.is_idle());
++}
+diff --git a/src/client/shell_runtime.rs b/src/client/shell_runtime.rs
+index 66a4186..36b4db6 100644
+--- a/src/client/shell_runtime.rs
++++ b/src/client/shell_runtime.rs
+@@ -800,15 +800,25 @@ pub(super) fn finish_client_shell_input(
+             }
+             continue;
+         }
+-        if !active_endpoint_online {
+-            continue;
+-        }
+-        if pending_activation.is_some() {
++        if !active_endpoint_online || pending_activation.is_some() {
+             // Pane input and non-focus host effects do not cross the frozen handoff boundary.
++            if let Some(shell) = state.shell.as_mut() {
++                shell.discard_predictions();
++            }
+             continue;
+         }
+         write_to_server(endpoints, &request).map_err(ClientError::ConnectionLost)?;
++        if let Some(shell) = state.shell.as_mut() {
++            shell.observe_sent_input(&request, std::time::Instant::now());
++        }
+     }
++    // Predicted glyphs appear or vanish as keys are sent, without a surface update.
++    let frame = match state.shell.as_mut() {
++        Some(shell) if shell.prediction_repaint_pending() => shell
++            .compose(state.reported_size.0, state.reported_size.1)
++            .or(frame),
++        _ => frame,
++    };
+     if let Some(frame) = frame {
+         if pending_activation.is_some() {
+             state.present_frame(frame);
+diff --git a/src/config.rs b/src/config.rs
+index 925423d..b1ec36b 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -24,9 +24,9 @@ pub use self::{
+     model::{
+         validated_sidebar_bounds, AgentPanelSortConfig, Config, ConfigReloadReport,
+         ConfigReloadStatus, HostCursorModeConfig, NewTerminalCwdConfig, PaneBordersConfig,
+-        ShellModeConfig, SidebarCollapsedModeConfig, StatusIndicatorStyle, TabBarPositionConfig,
+-        ToastClipboardPosition, ToastConfig, ToastDelivery, ToastHerdrPosition,
+-        UpdateChannelConfig, MAX_TOAST_DELAY_SECONDS,
++        PredictiveEchoConfig, ShellModeConfig, SidebarCollapsedModeConfig, StatusIndicatorStyle,
++        TabBarPositionConfig, ToastClipboardPosition, ToastConfig, ToastDelivery,
++        ToastHerdrPosition, UpdateChannelConfig, MAX_TOAST_DELAY_SECONDS,
+     },
+     sidebar::{
+         AgentSidebarToken, AgentsSidebarConfig, SidebarConfig, SidebarTokenStyle,
+diff --git a/src/config/model.rs b/src/config/model.rs
+index 29802fd..facd7d7 100644
+--- a/src/config/model.rs
++++ b/src/config/model.rs
+@@ -1062,16 +1062,31 @@ pub struct RemoteConfig {
+     /// Add keepalive fallbacks and private connection reuse for `herdr --remote`.
+     /// Set false to run plain ssh unchanged. Default: true.
+     pub manage_ssh_config: bool,
++    /// Draw typed characters locally before the remote echo arrives, like Mosh.
++    /// "adaptive" predicts only on slow links; "always" predicts on every remote link.
++    /// Default: "always".
++    pub predictive_echo: PredictiveEchoConfig,
+ }
+ 
+ impl Default for RemoteConfig {
+     fn default() -> Self {
+         Self {
+             manage_ssh_config: true,
++            predictive_echo: PredictiveEchoConfig::Always,
+         }
+     }
+ }
+ 
++/// Client-side predictive local echo for remote panes.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum PredictiveEchoConfig {
++    Off,
++    Adaptive,
++    #[default]
++    Always,
++}
++
+ #[derive(Debug, Default, Deserialize)]
+ #[serde(default)]
+ pub struct ExperimentalConfig {
+@@ -1636,6 +1651,24 @@ switch_ascii_input_source_in_prefix = true
+         assert!(config.experimental.switch_ascii_input_source_in_prefix);
+     }
+ 
++    #[test]
++    fn remote_predictive_echo_defaults_always_and_parses_modes() {
++        assert_eq!(
++            Config::default().remote.predictive_echo,
++            PredictiveEchoConfig::Always
++        );
++        for (raw, expected) in [
++            ("off", PredictiveEchoConfig::Off),
++            ("adaptive", PredictiveEchoConfig::Adaptive),
++            ("always", PredictiveEchoConfig::Always),
++        ] {
++            let config: Config =
++                toml::from_str(&format!("[remote]\npredictive_echo = \"{raw}\"\n")).unwrap();
++            assert_eq!(config.remote.predictive_echo, expected);
++        }
++        assert!(toml::from_str::<Config>("[remote]\npredictive_echo = \"sometimes\"\n").is_err());
++    }
++
+     #[test]
+     fn cjk_ime_cursor_shape_default_steady_block_and_parse() {
+         let default_config = Config::default();
+diff --git a/src/main.rs b/src/main.rs
+index f97e7e2..ce3d522 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -411,6 +411,11 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
+ # Set false to run plain ssh against your ssh config unchanged — this does not
+ # force keepalive or multiplexing off, it only stops herdr from adding its own.
+ # manage_ssh_config = true
++# Predictive local echo for remote panes: "off", "adaptive" (slow links only), or "always".
++# Typed characters are drawn locally (underlined while unconfirmed on slow links) until the
++# remote echo arrives. "always" also shows what you type at a remote password prompt for a moment;
++# "adaptive" waits for one echo first, so it does not.
++# predictive_echo = "always"
+ 
+ [experimental]
+ # Allow launching herdr from inside a herdr-managed pane.
