@@ -1,0 +1,9 @@
+id = "wisammad.instant-typing"
+name = "Instant Typing"
+version = "1.0.0"
+min_herdr_version = "0.9.5"
+description = "Instant typing and deleting on remote machines, like Mosh. Replaces your Herdr 0.9.5 with a patched build and keeps the original."
+platforms = ["macos", "linux"]
+
+[[build]]
+command = ["sh", "install.sh"]
