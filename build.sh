@@ -36,7 +36,7 @@ git apply ../../instant-typing.patch
 cargo test --locked --bin herdr -- client:: config::
 cargo build --release --locked
 
-[ -e "$target.original" ] || cp -p "$target" "$target.original"
+[ -e "$target.original" ] || cp -pP "$target" "$target.original"
 cp target/release/herdr "$target.new" && mv "$target.new" "$target"
 echo "Installed. Close the Herdr window (prefix, then q) and run herdr again."
 echo "To go back: mv '$target.original' '$target'"
