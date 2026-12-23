@@ -46,7 +46,7 @@ predictive_echo = "adaptive" # or "always" (default), "off"
 - **Passwords:** with `always`, a password typed at a remote prompt can show on your screen for up to 5 seconds. `adaptive` avoids that, but the first letters are slow.
 - **Still slow:** Enter, edits in the middle of a line, and deleting a word that has punctuation in it.
 - `herdr update` replaces this build, and a newer Herdr needs a newer version of this plugin.
-- Tested on an Apple silicon Mac with Claude Code. Linux and other agents are untested.
+- Typing was tested on an Apple silicon Mac with Claude Code. On Linux only installing and undoing were tested. Other agents and typing on Intel Macs are untested.
 
 `stress.py` types like a person, typos and all, and reports every time text jumps backwards. `--stalls` also freezes the connection now and then. How to run it is at the top of the file.
 
