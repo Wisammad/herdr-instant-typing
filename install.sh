@@ -2,7 +2,7 @@
 # Downloads Herdr 0.9.5 with instant typing and puts it where your herdr is now.
 set -eu
 cd "$(dirname "$0")"
-RELEASE=v1.0.0
+RELEASE=v1.0.1
 
 target=$(command -v herdr) || { echo "Install Herdr 0.9.5 first: https://herdr.dev" >&2; exit 1; }
 [ "$("$target" --version)" = "herdr 0.9.5" ] || { echo "This is for Herdr 0.9.5, you have $("$target" --version)" >&2; exit 1; }

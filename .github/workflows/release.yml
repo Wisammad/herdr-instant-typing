@@ -63,7 +63,7 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-15-intel, name: herdr-macos-x86_64 }
           - { target: aarch64-apple-darwin, os: macos-latest, name: herdr-macos-aarch64 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps: *setup
   release:
     needs: [test, build]

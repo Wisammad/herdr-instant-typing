@@ -96,10 +96,10 @@ index 04a3ddb..e7bd568 100644
                  config.experimental.switch_ascii_input_source_in_prefix;
 diff --git a/src/client/shell/prediction.rs b/src/client/shell/prediction.rs
 new file mode 100644
-index 0000000..e874d94
+index 0000000..dcb500f
 --- /dev/null
 +++ b/src/client/shell/prediction.rs
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,862 @@
 +//! Mosh-style predictive local echo for one remote pane.
 +//!
 +//! The engine is pure client presentation state: it never touches the authoritative pane
@@ -381,7 +381,7 @@ index 0000000..e874d94
 +    }
 +
 +    fn start_prediction(&mut self, view: &PredictionView<'_>, now: Instant) -> bool {
-+        if self.enabled() && !self.pending.is_empty() && view.context != self.context {
++        if self.enabled() && view.context != self.context {
 +            self.reset();
 +        }
 +        if self.sealed {
@@ -757,10 +757,13 @@ index 0000000..e874d94
 +                self.give_up(now);
 +            } else if let Some(drawn_at) = self.drawn_at.filter(|_| self.visible()) {
 +                // A drawn glyph that has outlived one round trip is redrawn underlined.
-+                self.repaint |= self.pending.iter().any(|glyph| {
++                if self.pending.iter().any(|glyph| {
 +                    self.underline_at(glyph)
 +                        .is_some_and(|at| at > drawn_at && at <= now)
-+                });
++                }) {
++                    self.repaint = true;
++                    self.drawn_at = Some(now);
++                }
 +            }
 +        }
 +        self.take_repaint()
@@ -961,10 +964,10 @@ index 0000000..e874d94
 +mod tests;
 diff --git a/src/client/shell/prediction_tests.rs b/src/client/shell/prediction_tests.rs
 new file mode 100644
-index 0000000..e3156a2
+index 0000000..7b0e269
 --- /dev/null
 +++ b/src/client/shell/prediction_tests.rs
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,588 @@
 +use super::*;
 +
 +const CONTEXT: u64 = 7;
@@ -1285,6 +1288,32 @@ index 0000000..e3156a2
 +}
 +
 +#[test]
++fn another_pane_stays_hidden_until_it_echoes_even_with_nothing_pending() {
++    let start = Instant::now();
++    let (mut engine, _) = confirmed(PredictiveEchoConfig::Adaptive, start, 120);
++    let password = frame(["Password:", "", ""], (10, 0));
++    let other = PredictionView {
++        context: CONTEXT + 1,
++        frame: &password,
++        inner: INNER,
++    };
++    engine.predict(&other, 's', ms(start, 500));
++    assert!(!engine.visible());
++}
++
++#[test]
++fn an_underline_that_cannot_be_drawn_yet_is_requested_once() {
++    let start = Instant::now();
++    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 120);
++    engine.predict(&view(&echoed), 'b', ms(start, 130));
++    engine.commit_draw(PredictionDraw::Drawn(ms(start, 130)));
++    let due = ms(start, 260);
++    assert!(engine.tick(due));
++    assert!(!engine.tick(due));
++    assert!(engine.deadline().is_some_and(|deadline| deadline > due));
++}
++
++#[test]
 +fn context_change_invalidates_predictions() {
 +    let start = Instant::now();
 +    let (mut engine, echoed) = confirmed(PredictiveEchoConfig::Always, start, 40);
@@ -1529,7 +1558,7 @@ index 0000000..e3156a2
 +}
 diff --git a/src/client/shell/predictive_echo.rs b/src/client/shell/predictive_echo.rs
 new file mode 100644
-index 0000000..5c08bfb
+index 0000000..9cc4e5b
 --- /dev/null
 +++ b/src/client/shell/predictive_echo.rs
 @@ -0,0 +1,224 @@
@@ -1587,7 +1616,7 @@ index 0000000..5c08bfb
 +            PredictionInput::EraseWord
 +        }
 +        ClientPaneInputEvent::Key {
-+            kind: crate::protocol::ClientKeyKind::Press,
++            kind: crate::protocol::ClientKeyKind::Press | crate::protocol::ClientKeyKind::Repeat,
 +            modifiers,
 +            repeat_count,
 +            generated_text: Some(text),
@@ -1839,10 +1868,10 @@ index 05bfc26..0bd36fa 100644
  mod startup_overlays;
 diff --git a/src/client/shell/tests/predictive_echo.rs b/src/client/shell/tests/predictive_echo.rs
 new file mode 100644
-index 0000000..6bd2373
+index 0000000..b0feb4f
 --- /dev/null
 +++ b/src/client/shell/tests/predictive_echo.rs
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,252 @@
 +use super::*;
 +use crate::config::PredictiveEchoConfig;
 +
@@ -1996,6 +2025,20 @@ index 0000000..6bd2373
 +        state.apply_pane_surface_patch(next),
 +        ClientPaneSurfacePatchOutcome::Applied(Some(_))
 +    ));
++}
++
++#[test]
++fn a_held_letter_is_predicted() {
++    let mut state = predicting_state(PredictiveEchoConfig::Always, true);
++    let held = crate::input::TerminalKey::new(KeyCode::Char('x'), KeyModifiers::NONE)
++        .with_kind(crossterm::event::KeyEventKind::Repeat)
++        .with_generated_text(Some("x".into()));
++    let request = ClientMessage::ClientShellPaneInput {
++        pane_id: "pane_1".into(),
++        events: vec![ClientPaneInputEvent::from_terminal_key(held).unwrap()],
++    };
++    state.observe_sent_input(&request, std::time::Instant::now());
++    assert!(!state.prediction.is_idle());
 +}
 +
 +#[test]
